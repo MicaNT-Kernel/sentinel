@@ -7,10 +7,35 @@
 // ============================================================================
 
 #include "sentinel.hpp"
+#include <filesystem>
 #include <iostream>
 #include <fstream>
 
 using namespace sentinel;
+
+namespace {
+
+constexpr uintmax_t kMaxScanFileBytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB safety limit
+
+const char* severityLabel(uint32_t level) {
+    if (level >= 5) return "CRITICAL";
+    if (level == 4) return "HIGH";
+    if (level == 3) return "MEDIUM";
+    return "LOW";
+}
+
+bool parseMitigationPolicyName(std::string_view name, MitigationPolicy& outPolicy) {
+    if (name == "dep") { outPolicy = MitigationPolicy::DEP; return true; }
+    if (name == "aslr") { outPolicy = MitigationPolicy::ASLR; return true; }
+    if (name == "cfg") { outPolicy = MitigationPolicy::ControlFlowGuard; return true; }
+    if (name == "acg") { outPolicy = MitigationPolicy::ArbitraryCodeGuard; return true; }
+    if (name == "child") { outPolicy = MitigationPolicy::ChildProcessPolicy; return true; }
+    if (name == "handles") { outPolicy = MitigationPolicy::StrictHandleCheck; return true; }
+    if (name == "sehop") { outPolicy = MitigationPolicy::SEHOP; return true; }
+    return false;
+}
+
+} // namespace
 
 void printUsage() {
     std::cout << "Sentinel Security System v10.0.26100.1 (Sovereign Clean-Room Edition)\n"
@@ -89,9 +114,27 @@ int main(int argc, char** argv) {
         std::string target = argv[2];
         std::string contentToScan = target;
 
-        std::ifstream file(target, std::ios::binary);
-        if (file.is_open()) {
-            contentToScan = std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        std::error_code fsEc;
+        if (std::filesystem::is_regular_file(target, fsEc)) {
+            const uintmax_t fileSize = std::filesystem::file_size(target, fsEc);
+            if (fsEc) {
+                std::cerr << "Error: Unable to stat file: " << target << "\n";
+                return 1;
+            }
+            if (fileSize > kMaxScanFileBytes) {
+                std::cerr << "Error: File exceeds maximum supported scan size (64 MiB): " << target << "\n";
+                return 1;
+            }
+            std::ifstream file(target, std::ios::binary);
+            if (!file.is_open()) {
+                std::cerr << "Error: Unable to open file for scanning: " << target << "\n";
+                return 1;
+            }
+            contentToScan.resize(static_cast<size_t>(fileSize));
+            if (fileSize > 0 && !file.read(contentToScan.data(), static_cast<std::streamsize>(fileSize))) {
+                std::cerr << "Error: Failed to read file contents: " << target << "\n";
+                return 1;
+            }
             std::cout << "[SentinelScan] Scanning file: " << target << " (" << contentToScan.size() << " bytes)...\n";
         } else {
             std::cout << "[SentinelScan] Scanning input string payload...\n";
@@ -105,7 +148,7 @@ int main(int argc, char** argv) {
                       << "  Threat Name:     " << detection.threatName << "\n"
                       << "  Category:        " << detection.threatCategory << "\n"
                       << "  Signature Match: " << detection.signatureMatched << "\n"
-                      << "  Severity:        Level " << detection.severityLevel << " / 5 (CRITICAL)\n"
+                      << "  Severity:        Level " << detection.severityLevel << " / 5 (" << severityLabel(detection.severityLevel) << ")\n"
                       << "  Action:          Payload Quarantine & Execution Terminated\n";
             return 2;
         } else if (AmsiResultIsBlockedByAdmin(result)) {
@@ -131,23 +174,29 @@ int main(int argc, char** argv) {
                       << "  Control Flow Guard (CFG):                " << (mgr.isPolicyEnabled(MitigationPolicy::ControlFlowGuard) ? "ENFORCED" : "DISABLED") << "\n"
                       << "  Arbitrary Code Guard (ACG):              " << (mgr.isPolicyEnabled(MitigationPolicy::ArbitraryCodeGuard) ? "ENFORCED" : "DISABLED") << "\n"
                       << "  Child Process Creation Block:            " << (mgr.isPolicyEnabled(MitigationPolicy::ChildProcessPolicy) ? "ENFORCED" : "DISABLED") << "\n"
+                      << "  Strict Handle Integrity Check:           " << (mgr.isPolicyEnabled(MitigationPolicy::StrictHandleCheck) ? "ENFORCED" : "DISABLED") << "\n"
                       << "  SEH Overwrite Protection (SEHOP):        " << (mgr.isPolicyEnabled(MitigationPolicy::SEHOP) ? "ENFORCED" : "DISABLED") << "\n"
                       << "-------------------------------------------------------------------------------\n"
                       << "  Total Exploit Attempts Neutralized:      " << mgr.getTotalBlocks() << "\n";
             return 0;
         }
-        if (sub == "enable" && argc >= 4) {
+        if ((sub == "enable" || sub == "disable") && argc >= 4) {
             std::string policyName = argv[3];
-            if (policyName == "acg") mgr.enablePolicy(MitigationPolicy::ArbitraryCodeGuard);
-            else if (policyName == "child") mgr.enablePolicy(MitigationPolicy::ChildProcessPolicy);
-            else {
+            MitigationPolicy policy{};
+            if (!parseMitigationPolicyName(policyName, policy)) {
                 std::cerr << "Unknown policy: " << policyName << "\n";
                 return 1;
             }
-            std::cout << "Policy enabled: " << policyName << "\n";
+            if (sub == "enable") {
+                mgr.enablePolicy(policy);
+                std::cout << "Policy enabled: " << policyName << "\n";
+            } else {
+                mgr.disablePolicy(policy);
+                std::cout << "Policy disabled: " << policyName << "\n";
+            }
             return 0;
         }
-        std::cerr << "usage: sentinel guard [status | enable <policy>]\n";
+        std::cerr << "usage: sentinel guard [status | enable <policy> | disable <policy>]\n";
         return 1;
     }
 

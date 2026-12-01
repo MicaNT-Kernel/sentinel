@@ -22,6 +22,8 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cctype>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -141,12 +143,14 @@ public:
     }
 
     bool registerProduct(const SecurityProduct& product) {
+        if (product.guid.empty()) return false;
         std::lock_guard<std::mutex> lock(m_mutex);
         m_products[product.guid] = product;
         return true;
     }
 
     bool unregisterProduct(const std::string& guid) {
+        if (guid.empty()) return false;
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_products.erase(guid) > 0;
     }
@@ -154,12 +158,56 @@ public:
     std::vector<SecurityProduct> getProducts(SecurityProvider provider = SecurityProvider::All) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<SecurityProduct> result;
+        const uint32_t mask = static_cast<uint32_t>(provider);
+        if (mask == 0) return result;
         for (const auto& [_, prod] : m_products) {
-            if (provider == SecurityProvider::All || prod.providerType == provider) {
+            if (provider == SecurityProvider::All ||
+                (static_cast<uint32_t>(prod.providerType) & mask) != 0) {
                 result.push_back(prod);
             }
         }
         return result;
+    }
+
+    // Evaluates WSC_SECURITY_PROVIDER_HEALTH (0=GOOD, 1=NOTMONITORED, 2=POOR, 3=SNOOZE)
+    uint32_t evaluateProviderHealth(uint32_t providersMask) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        constexpr uint32_t kGood = 0;
+        constexpr uint32_t kPoor = 2;
+        constexpr uint32_t kSnooze = 3;
+
+        const bool checkAv = (providersMask & static_cast<uint32_t>(SecurityProvider::Antivirus)) != 0;
+        const bool checkFw = (providersMask & static_cast<uint32_t>(SecurityProvider::Firewall)) != 0;
+
+        bool avGood = false;
+        bool avSnoozed = false;
+        bool fwGood = false;
+        bool fwSnoozed = false;
+
+        for (const auto& [_, p] : m_products) {
+            if (p.providerType == SecurityProvider::Antivirus) {
+                if (p.state == ProductState::On && p.signatureStatus == SignatureStatus::UpToDate) {
+                    avGood = true;
+                } else if (p.state == ProductState::Snoozed) {
+                    avSnoozed = true;
+                }
+            }
+            if (p.providerType == SecurityProvider::Firewall) {
+                if (p.state == ProductState::On) {
+                    fwGood = true;
+                } else if (p.state == ProductState::Snoozed) {
+                    fwSnoozed = true;
+                }
+            }
+        }
+
+        if (checkAv && !avGood) {
+            return avSnoozed ? kSnooze : kPoor;
+        }
+        if (checkFw && !fwGood) {
+            return fwSnoozed ? kSnooze : kPoor;
+        }
+        return kGood;
     }
 
     std::string getHealthSummary() const {
@@ -254,20 +302,78 @@ public:
         seedSignatures();
     }
 
+    bool addAdminBlockedPattern(std::string_view pattern) {
+        if (pattern.empty()) return false;
+        std::string lower(pattern);
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_adminBlockedPatterns.push_back(std::move(lower));
+        return true;
+    }
+
+    void clearAdminBlockedPatterns() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_adminBlockedPatterns.clear();
+    }
+
     AmsiResult scanBuffer(const void* buffer, size_t length, std::string_view contentName, ThreatDetection* pDetection = nullptr) {
+        if (pDetection) {
+            *pDetection = ThreatDetection{};
+        }
         if (!buffer || length == 0) return AmsiResult::Clean;
         std::string_view content(reinterpret_cast<const char*>(buffer), length);
-        return scanString(content, contentName, pDetection);
+        AmsiResult direct = scanString(content, contentName, pDetection);
+        if (direct != AmsiResult::Clean) {
+            return direct;
+        }
+
+        // Detect UTF-16LE encoded ASCII payloads (standard Windows PowerShell AMSI buffer layout)
+        if (length >= 2 && (length % 2) == 0) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(buffer);
+            size_t utf16AsciiCount = 0;
+            const size_t units = length / 2;
+            std::string decoded;
+            decoded.reserve(units);
+            for (size_t i = 0; i < length; i += 2) {
+                if (bytes[i + 1] == 0 && bytes[i] != 0) {
+                    ++utf16AsciiCount;
+                    decoded.push_back(static_cast<char>(bytes[i]));
+                } else if (bytes[i] == 0 && bytes[i + 1] == 0) {
+                    // Trailing NUL terminator in UTF-16LE buffer
+                    ++utf16AsciiCount;
+                }
+            }
+            if (utf16AsciiCount == units && !decoded.empty()) {
+                return scanNormalizedLocked(decoded, pDetection, false);
+            }
+        }
+        return AmsiResult::Clean;
     }
 
     AmsiResult scanString(std::string_view content, std::string_view contentName, ThreatDetection* pDetection = nullptr) {
+        (void)contentName;
+        if (pDetection) {
+            *pDetection = ThreatDetection{};
+        }
+        return scanNormalizedLocked(content, pDetection, true);
+    }
+
+    uint64_t getTotalScans() const { return m_totalScans.load(std::memory_order_acquire); }
+    uint64_t getTotalDetections() const { return m_totalDetections.load(std::memory_order_acquire); }
+
+private:
+    AmsiResult scanNormalizedLocked(std::string_view content, ThreatDetection* pDetection, bool countScan) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_totalScans++;
+        if (countScan) {
+            m_totalScans.fetch_add(1, std::memory_order_release);
+        }
 
         // 1. EICAR Standard Antivirus Test String
-        const std::string_view eicarSignature = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+        constexpr std::string_view eicarSignature = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
         if (content.find(eicarSignature) != std::string_view::npos) {
-            m_totalDetections++;
+            m_totalDetections.fetch_add(1, std::memory_order_release);
             if (pDetection) {
                 pDetection->threatName = "Virus:DOS/EICAR_Test_File";
                 pDetection->threatCategory = "Standard Anti-Malware Test Vector";
@@ -278,14 +384,14 @@ public:
         }
 
         // 2. High-Severity In-Memory Exploit & Attack Signatures
-        std::string lowerContent = std::string(content);
+        std::string lowerContent(content);
         std::transform(lowerContent.begin(), lowerContent.end(), lowerContent.begin(), [](unsigned char c) {
             return static_cast<char>(std::tolower(c));
         });
 
         for (const auto& sig : m_malwareSignatures) {
             if (lowerContent.find(sig.pattern) != std::string::npos) {
-                m_totalDetections++;
+                m_totalDetections.fetch_add(1, std::memory_order_release);
                 if (pDetection) {
                     pDetection->threatName = sig.threatName;
                     pDetection->threatCategory = sig.category;
@@ -298,7 +404,7 @@ public:
 
         // 3. Admin-Policy Blocked Scripts
         for (const auto& blockedPattern : m_adminBlockedPatterns) {
-            if (lowerContent.find(blockedPattern) != std::string::npos) {
+            if (!blockedPattern.empty() && lowerContent.find(blockedPattern) != std::string::npos) {
                 if (pDetection) {
                     pDetection->threatName = "Policy:ScriptBlockedByAdministrator";
                     pDetection->threatCategory = "Administrative Policy Violation";
@@ -312,10 +418,6 @@ public:
         return AmsiResult::Clean;
     }
 
-    uint64_t getTotalScans() const { return m_totalScans; }
-    uint64_t getTotalDetections() const { return m_totalDetections; }
-
-private:
     struct MalwareSignature {
         std::string pattern;
         std::string threatName;
@@ -343,6 +445,12 @@ private:
             5
         });
         m_malwareSignatures.push_back({
+            "[system.reflection.assembly]::load([convert]::frombase64string",
+            "Trojan:PowerShell/ReflectiveAssemblyLoad",
+            "Fileless Payload Dropper",
+            4
+        });
+        m_malwareSignatures.push_back({
             "system.reflection.assembly::load([convert]::frombase64string",
             "Trojan:PowerShell/ReflectiveAssemblyLoad",
             "Fileless Payload Dropper",
@@ -359,8 +467,8 @@ private:
     mutable std::mutex m_mutex;
     std::vector<MalwareSignature> m_malwareSignatures;
     std::vector<std::string> m_adminBlockedPatterns;
-    uint64_t m_totalScans{0};
-    uint64_t m_totalDetections{0};
+    std::atomic<uint64_t> m_totalScans{0};
+    std::atomic<uint64_t> m_totalDetections{0};
 };
 
 // ============================================================================
@@ -405,6 +513,7 @@ public:
     }
 
     bool isPolicyEnabled(MitigationPolicy policy) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
         return (m_activePolicies & static_cast<uint32_t>(policy)) != 0;
     }
 
@@ -419,17 +528,23 @@ public:
     }
 
     bool testMitigation(MitigationPolicy policy, bool hasViolationAttempt) {
-        if (!isPolicyEnabled(policy)) return true; // Not blocked if policy disabled
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if ((m_activePolicies & static_cast<uint32_t>(policy)) == 0) return true; // Not blocked if policy disabled
         if (hasViolationAttempt) {
-            std::lock_guard<std::mutex> lock(m_mutex);
             m_totalMitigationBlocks++;
             return false; // Exploit blocked
         }
         return true;
     }
 
-    uint32_t getActivePoliciesBitmask() const { return m_activePolicies; }
-    uint64_t getTotalBlocks() const { return m_totalMitigationBlocks; }
+    uint32_t getActivePoliciesBitmask() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_activePolicies;
+    }
+    uint64_t getTotalBlocks() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_totalMitigationBlocks;
+    }
 
 private:
     mutable std::mutex m_mutex;
@@ -454,22 +569,35 @@ public:
         m_passTheHashProtected = true;
     }
 
-    bool isVsmActive() const { return m_vsmEnabled; }
-    bool isLsaIsolated() const { return m_lsaIsoIsolated; }
-    bool isPassTheHashProtected() const { return m_passTheHashProtected; }
+    bool isVsmActive() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_vsmEnabled;
+    }
+    bool isLsaIsolated() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_lsaIsoIsolated;
+    }
+    bool isPassTheHashProtected() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_passTheHashProtected;
+    }
 
     bool simulateMemoryDumpAttempt(uint32_t targetPid, std::string& outFailureReason) {
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (m_lsaIsoIsolated) {
-            std::lock_guard<std::mutex> lock(m_mutex);
             m_blockedMemoryDumpAttempts++;
             outFailureReason = "ACCESS_DENIED: LSA Process (PID " + std::to_string(targetPid) +
                                ") is protected inside Isolated User Mode (IUM) VSM Trustlet Enclave. Raw memory reading blocked.";
             return false;
         }
+        outFailureReason.clear();
         return true;
     }
 
-    uint64_t getBlockedDumps() const { return m_blockedMemoryDumpAttempts; }
+    uint64_t getBlockedDumps() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_blockedMemoryDumpAttempts;
+    }
 
 private:
     mutable std::mutex m_mutex;
@@ -519,10 +647,37 @@ public:
 // 7. Clean-Room Win32 C ABI Exports
 // ============================================================================
 
+inline std::string wideToUtf8(const wchar_t* wideStr) {
+    std::string out;
+    if (!wideStr) return out;
+    for (const wchar_t* p = wideStr; *p != L'\0'; ++p) {
+        uint32_t cp = static_cast<uint32_t>(*p);
+        if (cp <= 0x7Fu) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | ((cp >> 6) & 0x1Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            out.push_back(static_cast<char>(0xF0u | ((cp >> 18) & 0x07u)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out += "\xEF\xBF\xBD"; // U+FFFD replacement character
+        }
+    }
+    return out;
+}
+
 extern "C" {
 
 inline SENTINEL_EXPORT int32_t WINAPI AmsiInitialize(const wchar_t* appName, void** amsiContext) {
     if (!amsiContext) return E_POINTER;
+    if (!appName || *appName == L'\0') return E_INVALIDARG;
     *amsiContext = &SentinelScanEngine::get();
     return S_OK;
 }
@@ -543,35 +698,29 @@ inline SENTINEL_EXPORT void WINAPI AmsiCloseSession(void* amsiContext, void* ams
 }
 
 inline SENTINEL_EXPORT int32_t WINAPI AmsiScanBuffer(void* amsiContext, const void* buffer, size_t length, const wchar_t* contentName, void* amsiSession, uint32_t* result) {
-    (void)amsiContext;
     (void)contentName;
     (void)amsiSession;
-    if (!buffer || !result) return E_INVALIDARG;
+    if (!amsiContext || !buffer || !result) return E_INVALIDARG;
     auto res = SentinelScanEngine::get().scanBuffer(buffer, length, "buffer");
     *result = static_cast<uint32_t>(res);
     return S_OK;
 }
 
 inline SENTINEL_EXPORT int32_t WINAPI AmsiScanString(void* amsiContext, const wchar_t* string, const wchar_t* contentName, void* amsiSession, uint32_t* result) {
-    (void)amsiContext;
     (void)contentName;
     (void)amsiSession;
-    if (!string || !result) return E_INVALIDARG;
-    
-    // Narrow wchar_t string for scanning
-    std::string narrow;
-    while (*string) {
-        narrow += static_cast<char>(*string++);
-    }
-    auto res = SentinelScanEngine::get().scanString(narrow, "string");
+    if (!amsiContext || !string || !result) return E_INVALIDARG;
+
+    const std::string utf8 = wideToUtf8(string);
+    auto res = SentinelScanEngine::get().scanString(utf8, "string");
     *result = static_cast<uint32_t>(res);
     return S_OK;
 }
 
 inline SENTINEL_EXPORT int32_t WINAPI WscGetSecurityProviderHealth(uint32_t providers, uint32_t* pHealth) {
     if (!pHealth) return E_POINTER;
-    (void)providers;
-    *pHealth = 0; // WSC_SECURITY_PROVIDER_HEALTH_GOOD
+    if (providers == 0) return E_INVALIDARG;
+    *pHealth = SentinelCenterManager::get().evaluateProviderHealth(providers);
     return S_OK;
 }
 
