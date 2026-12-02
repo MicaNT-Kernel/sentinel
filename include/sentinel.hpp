@@ -32,6 +32,7 @@
 #include <unordered_set>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <chrono>
 #include <sstream>
 #include <iomanip>
@@ -171,10 +172,16 @@ public:
 
     // Evaluates WSC_SECURITY_PROVIDER_HEALTH (0=GOOD, 1=NOTMONITORED, 2=POOR, 3=SNOOZE)
     uint32_t evaluateProviderHealth(uint32_t providersMask) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
         constexpr uint32_t kGood = 0;
+        constexpr uint32_t kNotMonitored = 1;
         constexpr uint32_t kPoor = 2;
         constexpr uint32_t kSnooze = 3;
+
+        if (providersMask == 0) {
+            return kNotMonitored;
+        }
+
+        std::lock_guard<std::mutex> lock(m_mutex);
 
         const bool checkAv = (providersMask & static_cast<uint32_t>(SecurityProvider::Antivirus)) != 0;
         const bool checkFw = (providersMask & static_cast<uint32_t>(SecurityProvider::Firewall)) != 0;
@@ -201,12 +208,19 @@ public:
             }
         }
 
+        // Aggregate worst health across all requested providers (POOR takes precedence over SNOOZE).
+        bool anyPoor = false;
+        bool anySnooze = false;
         if (checkAv && !avGood) {
-            return avSnoozed ? kSnooze : kPoor;
+            if (avSnoozed) anySnooze = true;
+            else anyPoor = true;
         }
         if (checkFw && !fwGood) {
-            return fwSnoozed ? kSnooze : kPoor;
+            if (fwSnoozed) anySnooze = true;
+            else anyPoor = true;
         }
+        if (anyPoor) return kPoor;
+        if (anySnooze) return kSnooze;
         return kGood;
     }
 
@@ -291,6 +305,28 @@ struct ThreatDetection {
     uint32_t severityLevel{5}; // 1 = Low, 5 = Critical
 };
 
+inline void appendCodePointUtf8(std::string& out, uint32_t cp) {
+    if (cp >= 0xD800u && cp <= 0xDFFFu) {
+        out += "\xEF\xBF\xBD"; // Reject unpaired UTF-16 surrogates
+    } else if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | ((cp >> 6) & 0x1Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | ((cp >> 18) & 0x07u)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out += "\xEF\xBF\xBD"; // U+FFFD replacement character
+    }
+}
+
 class SentinelScanEngine {
 public:
     static SentinelScanEngine& get() {
@@ -308,13 +344,15 @@ public:
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
             return static_cast<char>(std::tolower(c));
         });
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_adminBlockedPatterns.push_back(std::move(lower));
+        std::unique_lock<std::shared_mutex> lock(m_mutex);
+        if (std::find(m_adminBlockedPatterns.begin(), m_adminBlockedPatterns.end(), lower) == m_adminBlockedPatterns.end()) {
+            m_adminBlockedPatterns.push_back(std::move(lower));
+        }
         return true;
     }
 
     void clearAdminBlockedPatterns() {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::unique_lock<std::shared_mutex> lock(m_mutex);
         m_adminBlockedPatterns.clear();
     }
 
@@ -329,24 +367,40 @@ public:
             return direct;
         }
 
-        // Detect UTF-16LE encoded ASCII payloads (standard Windows PowerShell AMSI buffer layout)
-        if (length >= 2 && (length % 2) == 0) {
-            const auto* bytes = reinterpret_cast<const uint8_t*>(buffer);
-            size_t utf16AsciiCount = 0;
-            const size_t units = length / 2;
-            std::string decoded;
-            decoded.reserve(units);
-            for (size_t i = 0; i < length; i += 2) {
-                if (bytes[i + 1] == 0 && bytes[i] != 0) {
-                    ++utf16AsciiCount;
-                    decoded.push_back(static_cast<char>(bytes[i]));
-                } else if (bytes[i] == 0 && bytes[i + 1] == 0) {
-                    // Trailing NUL terminator in UTF-16LE buffer
-                    ++utf16AsciiCount;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(buffer);
+        if (length >= 2) {
+            // 1. Explicit UTF-16LE BOM (FF FE) or UTF-16BE BOM (FE FF)
+            const bool hasLeBom = (bytes[0] == 0xFFu && bytes[1] == 0xFEu);
+            const bool hasBeBom = (bytes[0] == 0xFEu && bytes[1] == 0xFFu);
+            if (hasLeBom || hasBeBom) {
+                std::string decoded = decodeUtf16Stream(bytes, length, hasBeBom, 2);
+                if (!decoded.empty()) {
+                    AmsiResult res = scanNormalizedLocked(decoded, pDetection, false, true);
+                    if (res != AmsiResult::Clean) return res;
+                }
+            } else {
+                // 2. BOM-less UTF-16LE heuristic (standard PowerShell AMSI buffer layout, tolerant of Unicode & odd tail)
+                const size_t pairCount = length / 2;
+                size_t lowAsciiHighZero = 0;
+                for (size_t i = 0; i + 1 < length; i += 2) {
+                    if (bytes[i + 1] == 0x00u && (bytes[i] == 0x00u || (bytes[i] >= 0x09u && bytes[i] <= 0x7Eu))) {
+                        ++lowAsciiHighZero;
+                    }
+                }
+                if (pairCount > 0 && lowAsciiHighZero * 2 >= pairCount) {
+                    std::string decoded = decodeUtf16Stream(bytes, length, false, 0);
+                    if (!decoded.empty()) {
+                        AmsiResult res = scanNormalizedLocked(decoded, pDetection, false, true);
+                        if (res != AmsiResult::Clean) return res;
+                    }
                 }
             }
-            if (utf16AsciiCount == units && !decoded.empty()) {
-                return scanNormalizedLocked(decoded, pDetection, false);
+
+            // 3. Embedded UTF-16LE wide-string runs inside binary / PE buffers
+            std::string embeddedWide = extractUtf16LeAsciiRuns(bytes, length);
+            if (!embeddedWide.empty()) {
+                AmsiResult res = scanNormalizedLocked(embeddedWide, pDetection, false, false);
+                if (res != AmsiResult::Clean) return res;
             }
         }
         return AmsiResult::Clean;
@@ -357,19 +411,167 @@ public:
         if (pDetection) {
             *pDetection = ThreatDetection{};
         }
-        return scanNormalizedLocked(content, pDetection, true);
+        return scanNormalizedLocked(content, pDetection, true, true);
     }
 
     uint64_t getTotalScans() const { return m_totalScans.load(std::memory_order_acquire); }
     uint64_t getTotalDetections() const { return m_totalDetections.load(std::memory_order_acquire); }
 
 private:
-    AmsiResult scanNormalizedLocked(std::string_view content, ThreatDetection* pDetection, bool countScan) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (countScan) {
-            m_totalScans.fetch_add(1, std::memory_order_release);
+    static std::string decodeUtf16Stream(const uint8_t* bytes, size_t length, bool bigEndian, size_t startOffset) {
+        std::string out;
+        if (startOffset >= length) return out;
+        out.reserve((length - startOffset) / 2);
+        for (size_t i = startOffset; i + 1 < length; i += 2) {
+            uint32_t u1 = bigEndian
+                ? (static_cast<uint32_t>(bytes[i]) << 8) | static_cast<uint32_t>(bytes[i + 1])
+                : static_cast<uint32_t>(bytes[i]) | (static_cast<uint32_t>(bytes[i + 1]) << 8);
+            if (u1 == 0) continue; // Ignore embedded/trailing NUL code units
+            if (u1 >= 0xD800u && u1 <= 0xDBFFu && i + 3 < length) {
+                uint32_t u2 = bigEndian
+                    ? (static_cast<uint32_t>(bytes[i + 2]) << 8) | static_cast<uint32_t>(bytes[i + 3])
+                    : static_cast<uint32_t>(bytes[i + 2]) | (static_cast<uint32_t>(bytes[i + 3]) << 8);
+                if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                    uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                    appendCodePointUtf8(out, cp);
+                    i += 2;
+                    continue;
+                }
+            }
+            appendCodePointUtf8(out, u1);
+        }
+        return out;
+    }
+
+    static std::string extractUtf16LeAsciiRuns(const uint8_t* bytes, size_t length) {
+        std::string out;
+        constexpr size_t kMinRunChars = 8;
+        auto isPrintableOrWs = [](uint8_t b) -> bool {
+            return (b >= 0x20u && b <= 0x7Eu) || b == '\t' || b == '\r' || b == '\n';
+        };
+        for (size_t parity = 0; parity < 2; ++parity) {
+            size_t i = parity;
+            while (i + 1 < length) {
+                size_t runStart = i;
+                while (i + 1 < length && isPrintableOrWs(bytes[i]) && bytes[i + 1] == 0x00u) {
+                    i += 2;
+                }
+                const size_t runChars = (i - runStart) / 2;
+                if (runChars >= kMinRunChars) {
+                    if (!out.empty()) out.push_back('\n');
+                    for (size_t k = runStart; k < i; k += 2) {
+                        out.push_back(static_cast<char>(bytes[k]));
+                    }
+                } else {
+                    i += 2;
+                }
+            }
+        }
+        return out;
+    }
+
+    static std::string normalizeForDeobfuscation(std::string_view input) {
+        std::string cleaned;
+        cleaned.reserve(input.size());
+        for (size_t i = 0; i < input.size(); ) {
+            const uint8_t b0 = static_cast<uint8_t>(input[i]);
+            // Strip UTF-8 BOM (EF BB BF) and zero-width chars (E2 80 8B..8D, E2 81 A0)
+            if (b0 == 0xEFu && i + 2 < input.size() &&
+                static_cast<uint8_t>(input[i + 1]) == 0xBBu &&
+                static_cast<uint8_t>(input[i + 2]) == 0xBFu) {
+                i += 3;
+                continue;
+            }
+            if (b0 == 0xE2u && i + 2 < input.size()) {
+                const uint8_t b1 = static_cast<uint8_t>(input[i + 1]);
+                const uint8_t b2 = static_cast<uint8_t>(input[i + 2]);
+                if ((b1 == 0x80u && (b2 == 0x8Bu || b2 == 0x8Cu || b2 == 0x8Du)) ||
+                    (b1 == 0x81u && b2 == 0xA0u)) {
+                    i += 3;
+                    continue;
+                }
+            }
+            // Strip embedded NULs, PowerShell backtick escapes, and CMD caret escapes
+            if (b0 == 0x00u || b0 == '`' || b0 == '^') {
+                ++i;
+                continue;
+            }
+            char c = static_cast<char>(std::tolower(b0));
+            if (c == '"') c = '\'';
+            cleaned.push_back(c);
+            ++i;
         }
 
+        // Collapse quote concatenation ('a' + 'b' -> 'ab') and spaces around '(', ')', ','
+        std::string out;
+        out.reserve(cleaned.size());
+        for (size_t i = 0; i < cleaned.size(); ) {
+            if (cleaned[i] == '\'') {
+                size_t j = i + 1;
+                while (j < cleaned.size() && (cleaned[j] == ' ' || cleaned[j] == '\t' || cleaned[j] == '\r' || cleaned[j] == '\n')) ++j;
+                if (j < cleaned.size() && cleaned[j] == '+') {
+                    ++j;
+                    while (j < cleaned.size() && (cleaned[j] == ' ' || cleaned[j] == '\t' || cleaned[j] == '\r' || cleaned[j] == '\n')) ++j;
+                    if (j < cleaned.size() && cleaned[j] == '\'') {
+                        i = j + 1; // Stitch concatenated string literals
+                        continue;
+                    }
+                }
+            }
+            const char ch = cleaned[i];
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                const bool prevPunct = !out.empty() && (out.back() == '(' || out.back() == ')' || out.back() == ',');
+                size_t nextNonWs = i + 1;
+                while (nextNonWs < cleaned.size() && (cleaned[nextNonWs] == ' ' || cleaned[nextNonWs] == '\t' || cleaned[nextNonWs] == '\r' || cleaned[nextNonWs] == '\n')) {
+                    ++nextNonWs;
+                }
+                const bool nextPunct = nextNonWs < cleaned.size() &&
+                    (cleaned[nextNonWs] == '(' || cleaned[nextNonWs] == ')' || cleaned[nextNonWs] == ',');
+                if (prevPunct || nextPunct) {
+                    i = nextNonWs;
+                    continue;
+                }
+            }
+            out.push_back(ch);
+            ++i;
+        }
+        return out;
+    }
+
+    static bool decodeBase64Token(std::string_view token, std::string& outBytes) {
+        auto b64Val = [](unsigned char c) -> int {
+            if (c >= 'A' && c <= 'Z') return c - 'A';
+            if (c >= 'a' && c <= 'z') return (c - 'a') + 26;
+            if (c >= '0' && c <= '9') return (c - '0') + 52;
+            if (c == '+') return 62;
+            if (c == '/') return 63;
+            return -1;
+        };
+        if (token.size() < 16 || (token.size() % 4) != 0) return false;
+        outBytes.clear();
+        outBytes.reserve((token.size() / 4) * 3);
+        for (size_t i = 0; i < token.size(); i += 4) {
+            const int v0 = b64Val(static_cast<unsigned char>(token[i]));
+            const int v1 = b64Val(static_cast<unsigned char>(token[i + 1]));
+            const bool p2 = (token[i + 2] == '=');
+            const bool p3 = (token[i + 3] == '=');
+            const int v2 = p2 ? 0 : b64Val(static_cast<unsigned char>(token[i + 2]));
+            const int v3 = p3 ? 0 : b64Val(static_cast<unsigned char>(token[i + 3]));
+            if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return false;
+            if (p2 && !p3) return false;
+            if ((p2 || p3) && i + 4 != token.size()) return false;
+            const uint32_t triple = (static_cast<uint32_t>(v0) << 18) |
+                                    (static_cast<uint32_t>(v1) << 12) |
+                                    (static_cast<uint32_t>(v2) << 6) |
+                                    static_cast<uint32_t>(v3);
+            outBytes.push_back(static_cast<char>((triple >> 16) & 0xFFu));
+            if (!p2) outBytes.push_back(static_cast<char>((triple >> 8) & 0xFFu));
+            if (!p3) outBytes.push_back(static_cast<char>(triple & 0xFFu));
+        }
+        return !outBytes.empty();
+    }
+
+    AmsiResult matchTextAlreadyLocked(std::string_view content, ThreatDetection* pDetection) const {
         // 1. EICAR Standard Antivirus Test String
         constexpr std::string_view eicarSignature = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
         if (content.find(eicarSignature) != std::string_view::npos) {
@@ -383,35 +585,97 @@ private:
             return AmsiResult::Detected;
         }
 
-        // 2. High-Severity In-Memory Exploit & Attack Signatures
+        // 2. Exact case-insensitive scan followed by deobfuscated normalization scan
         std::string lowerContent(content);
         std::transform(lowerContent.begin(), lowerContent.end(), lowerContent.begin(), [](unsigned char c) {
             return static_cast<char>(std::tolower(c));
         });
 
-        for (const auto& sig : m_malwareSignatures) {
-            if (lowerContent.find(sig.pattern) != std::string::npos) {
-                m_totalDetections.fetch_add(1, std::memory_order_release);
-                if (pDetection) {
-                    pDetection->threatName = sig.threatName;
-                    pDetection->threatCategory = sig.category;
-                    pDetection->signatureMatched = sig.pattern;
-                    pDetection->severityLevel = sig.severity;
+        auto checkSignatures = [&](std::string_view hay) -> AmsiResult {
+            for (const auto& sig : m_malwareSignatures) {
+                if (hay.find(sig.pattern) != std::string_view::npos) {
+                    m_totalDetections.fetch_add(1, std::memory_order_release);
+                    if (pDetection) {
+                        pDetection->threatName = sig.threatName;
+                        pDetection->threatCategory = sig.category;
+                        pDetection->signatureMatched = sig.pattern;
+                        pDetection->severityLevel = sig.severity;
+                    }
+                    return AmsiResult::Detected;
                 }
-                return AmsiResult::Detected;
             }
+            for (const auto& blockedPattern : m_adminBlockedPatterns) {
+                if (!blockedPattern.empty() && hay.find(blockedPattern) != std::string_view::npos) {
+                    if (pDetection) {
+                        pDetection->threatName = "Policy:ScriptBlockedByAdministrator";
+                        pDetection->threatCategory = "Administrative Policy Violation";
+                        pDetection->signatureMatched = blockedPattern;
+                        pDetection->severityLevel = 3;
+                    }
+                    return AmsiResult::BlockedByAdminStart;
+                }
+            }
+            return AmsiResult::Clean;
+        };
+
+        AmsiResult directRes = checkSignatures(lowerContent);
+        if (directRes != AmsiResult::Clean) return directRes;
+
+        const std::string deobf = normalizeForDeobfuscation(content);
+        if (deobf != lowerContent) {
+            AmsiResult deobfRes = checkSignatures(deobf);
+            if (deobfRes != AmsiResult::Clean) return deobfRes;
         }
 
-        // 3. Admin-Policy Blocked Scripts
-        for (const auto& blockedPattern : m_adminBlockedPatterns) {
-            if (!blockedPattern.empty() && lowerContent.find(blockedPattern) != std::string::npos) {
-                if (pDetection) {
-                    pDetection->threatName = "Policy:ScriptBlockedByAdministrator";
-                    pDetection->threatCategory = "Administrative Policy Violation";
-                    pDetection->signatureMatched = blockedPattern;
-                    pDetection->severityLevel = 3;
+        return AmsiResult::Clean;
+    }
+
+    AmsiResult scanNormalizedLocked(std::string_view content, ThreatDetection* pDetection, bool countScan, bool inspectBase64) {
+        std::shared_lock<std::shared_mutex> lock(m_mutex);
+        if (countScan) {
+            m_totalScans.fetch_add(1, std::memory_order_release);
+        }
+
+        AmsiResult res = matchTextAlreadyLocked(content, pDetection);
+        if (res != AmsiResult::Clean || !inspectBase64) {
+            return res;
+        }
+
+        // Bounded non-recursive Base64 payload inspection (handles PowerShell -EncodedCommand & Base64 cradles)
+        constexpr size_t kMaxTokenLen = 16384;
+        constexpr size_t kMaxTotalDecoded = 131072;
+        size_t totalDecoded = 0;
+        auto isB64Char = [](unsigned char c) -> bool {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+        };
+
+        std::string decoded;
+        for (size_t i = 0; i < content.size() && totalDecoded < kMaxTotalDecoded; ) {
+            if (!isB64Char(static_cast<unsigned char>(content[i]))) {
+                ++i;
+                continue;
+            }
+            const size_t start = i;
+            while (i < content.size() && isB64Char(static_cast<unsigned char>(content[i]))) {
+                ++i;
+            }
+            const size_t len = i - start;
+            if (len < 16 || len > kMaxTokenLen || (len % 4) != 0) continue;
+
+            if (!decodeBase64Token(content.substr(start, len), decoded)) continue;
+            totalDecoded += decoded.size();
+
+            res = matchTextAlreadyLocked(decoded, pDetection);
+            if (res != AmsiResult::Clean) return res;
+
+            if (decoded.size() >= 2) {
+                const auto* b = reinterpret_cast<const uint8_t*>(decoded.data());
+                const std::string utf16Decoded = decodeUtf16Stream(b, decoded.size(), false, 0);
+                if (!utf16Decoded.empty()) {
+                    res = matchTextAlreadyLocked(utf16Decoded, pDetection);
+                    if (res != AmsiResult::Clean) return res;
                 }
-                return AmsiResult::BlockedByAdminStart;
             }
         }
 
@@ -464,11 +728,11 @@ private:
         });
     }
 
-    mutable std::mutex m_mutex;
+    mutable std::shared_mutex m_mutex;
     std::vector<MalwareSignature> m_malwareSignatures;
     std::vector<std::string> m_adminBlockedPatterns;
-    std::atomic<uint64_t> m_totalScans{0};
-    std::atomic<uint64_t> m_totalDetections{0};
+    mutable std::atomic<uint64_t> m_totalScans{0};
+    mutable std::atomic<uint64_t> m_totalDetections{0};
 };
 
 // ============================================================================
@@ -512,24 +776,41 @@ public:
                            static_cast<uint32_t>(MitigationPolicy::SEHOP);
     }
 
+    static constexpr uint32_t kValidMitigationMask =
+        static_cast<uint32_t>(MitigationPolicy::DEP) |
+        static_cast<uint32_t>(MitigationPolicy::ASLR) |
+        static_cast<uint32_t>(MitigationPolicy::ControlFlowGuard) |
+        static_cast<uint32_t>(MitigationPolicy::ArbitraryCodeGuard) |
+        static_cast<uint32_t>(MitigationPolicy::ChildProcessPolicy) |
+        static_cast<uint32_t>(MitigationPolicy::StrictHandleCheck) |
+        static_cast<uint32_t>(MitigationPolicy::SEHOP);
+
     bool isPolicyEnabled(MitigationPolicy policy) const {
+        const uint32_t bits = static_cast<uint32_t>(policy) & kValidMitigationMask;
+        if (bits == 0) return false;
         std::lock_guard<std::mutex> lock(m_mutex);
-        return (m_activePolicies & static_cast<uint32_t>(policy)) != 0;
+        return (m_activePolicies & bits) == bits;
     }
 
     void enablePolicy(MitigationPolicy policy) {
+        const uint32_t bits = static_cast<uint32_t>(policy) & kValidMitigationMask;
+        if (bits == 0) return;
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_activePolicies |= static_cast<uint32_t>(policy);
+        m_activePolicies |= bits;
     }
 
     void disablePolicy(MitigationPolicy policy) {
+        const uint32_t bits = static_cast<uint32_t>(policy) & kValidMitigationMask;
+        if (bits == 0) return;
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_activePolicies &= ~static_cast<uint32_t>(policy);
+        m_activePolicies &= ~bits;
     }
 
     bool testMitigation(MitigationPolicy policy, bool hasViolationAttempt) {
+        const uint32_t bits = static_cast<uint32_t>(policy) & kValidMitigationMask;
+        if (bits == 0) return true;
         std::lock_guard<std::mutex> lock(m_mutex);
-        if ((m_activePolicies & static_cast<uint32_t>(policy)) == 0) return true; // Not blocked if policy disabled
+        if ((m_activePolicies & bits) != bits) return true; // Not blocked if policy disabled
         if (hasViolationAttempt) {
             m_totalMitigationBlocks++;
             return false; // Exploit blocked
@@ -582,9 +863,22 @@ public:
         return m_passTheHashProtected;
     }
 
+    void setVsmEnabled(bool enabled) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_vsmEnabled = enabled;
+    }
+    void setLsaIsolated(bool isolated) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_lsaIsoIsolated = isolated;
+    }
+    void setPassTheHashProtected(bool enabled) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_passTheHashProtected = enabled;
+    }
+
     bool simulateMemoryDumpAttempt(uint32_t targetPid, std::string& outFailureReason) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_lsaIsoIsolated) {
+        if (m_vsmEnabled && m_lsaIsoIsolated) {
             m_blockedMemoryDumpAttempts++;
             outFailureReason = "ACCESS_DENIED: LSA Process (PID " + std::to_string(targetPid) +
                                ") is protected inside Isolated User Mode (IUM) VSM Trustlet Enclave. Raw memory reading blocked.";
@@ -652,23 +946,16 @@ inline std::string wideToUtf8(const wchar_t* wideStr) {
     if (!wideStr) return out;
     for (const wchar_t* p = wideStr; *p != L'\0'; ++p) {
         uint32_t cp = static_cast<uint32_t>(*p);
-        if (cp <= 0x7Fu) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp <= 0x7FFu) {
-            out.push_back(static_cast<char>(0xC0u | ((cp >> 6) & 0x1Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0xFFFFu) {
-            out.push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0x10FFFFu) {
-            out.push_back(static_cast<char>(0xF0u | ((cp >> 18) & 0x07u)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else {
-            out += "\xEF\xBF\xBD"; // U+FFFD replacement character
+        if constexpr (sizeof(wchar_t) == 2) {
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                uint32_t next = static_cast<uint32_t>(*(p + 1));
+                if (next >= 0xDC00u && next <= 0xDFFFu) {
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (next - 0xDC00u));
+                    ++p;
+                }
+            }
         }
+        appendCodePointUtf8(out, cp);
     }
     return out;
 }

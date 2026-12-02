@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
         }
 
         ThreatDetection detection;
-        AmsiResult result = SentinelScanEngine::get().scanString(contentToScan, target, &detection);
+        AmsiResult result = SentinelScanEngine::get().scanBuffer(contentToScan.data(), contentToScan.size(), target, &detection);
 
         if (AmsiResultIsMalware(result)) {
             std::cout << "\n[!] THREAT DETECTED: Execution Blocked by Sentinel Security System!\n"
